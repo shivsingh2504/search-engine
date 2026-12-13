@@ -1,18 +1,18 @@
 import { makeRecords, readDataset, suggestColumns, type Row, type SearchRecord } from './data';
-import { buildIndex, exactSearch, searchIndex, type SearchEngine, type Vector } from './engine';
+import { buildIndex, destroyIndex, exactSearch, searchIndex, type SearchEngine } from './engine';
 import './style.css';
 
 type EmbedResponse = { id: number; type: 'status'; message: string } |
   { id: number; type: 'progress'; done: number; total: number } |
   { id: number; type: 'done'; buffer: ArrayBuffer; count: number; dimensions: number } |
   { id: number; type: 'error'; message: string };
-type PendingEmbed = { resolve: (vectors: Vector[]) => void; reject: (error: Error) => void; progress?: (done: number, total: number, status?: string) => void };
+type PendingEmbed = { resolve: (vectors: Float32Array) => void; reject: (error: Error) => void; progress?: (done: number, total: number, status?: string) => void };
 let embedWorker: Worker | undefined;
 let embedRequestId = 0;
 const pendingEmbeddings = new Map<number, PendingEmbed>();
 let rows: Row[] = [];
 let records: SearchRecord[] = [];
-let vectors: Vector[] = [];
+let vectors: Float32Array | undefined;
 let index: SearchEngine | undefined;
 let columns: string[] = [];
 let selectedText: string[] = [];
@@ -35,7 +35,7 @@ function shell(): void {
   root.innerHTML = `
     <header class="topbar"><a class="brand" href="#home" aria-label="Semantic Search home"><span class="brand-mark">S</span><span>semantic<span class="brand-light">search</span></span></a><nav><a href="#home" data-nav="home">Inside the engine</a><a href="#search" data-nav="search">Try your data</a></nav><button id="theme-toggle" class="theme-toggle">◐ <span>Dark</span></button></header>
     <main id="page"></main>
-    <footer><span>Semantic Search Engine</span><span>Local data processing · Browser embeddings · Multi-probe vector search</span></footer>`;
+    <footer><span>Semantic Search Engine</span><span>Local data processing · Browser embeddings · C++ WebAssembly search</span></footer>`;
   darkMode(localStorage.getItem('semantic-search-theme') === 'dark');
   $('#theme-toggle').addEventListener('click', () => darkMode(!document.documentElement.classList.contains('dark')));
   window.addEventListener('hashchange', navigate);
@@ -49,7 +49,7 @@ function navigate(): void {
 }
 
 function renderHome(): void {
-  $('#page').innerHTML = `<section class="hero"><div class="hero-copy"><div class="eyebrow"><span class="live-dot"></span> AN INTERACTIVE VECTOR SEARCH ENGINE</div><h1>Search your data<br><em>by meaning.</em></h1><p class="hero-text">Turn a dataset into a searchable vector space. Choose the fields, create embeddings, and watch a multi-probe bucket index find nearby results.</p><div class="hero-actions"><a class="primary-button" href="#search">Explore your data <span>↗</span></a><span class="privacy-note"><span class="lock">⌑</span> Your dataset stays in this browser</span></div><div class="hero-tags"><span>CSV</span><span>JSONL</span><span>PARQUET</span><i></i><span>Multi-table LSH bucket search</span></div></div><div class="hero-art"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="cube"><div class="cube-face cube-front"><b>VECTOR</b><span>0.14</span><span>0.82</span><span>-0.31</span><span>…</span></div><div class="cube-face cube-side"></div><div class="cube-face cube-top"></div></div><div class="art-chip chip-embed"><span class="chip-icon">✳</span><span><b>EMBEDDING</b><small>384 dimensions</small></span></div><div class="art-chip chip-hash"><span class="chip-icon purple">⌗</span><span><b>BUCKET CODE</b><small>1011 0010 …</small></span></div><div class="art-chip chip-result"><span class="chip-icon green">↗</span><span><b>TOP MATCH</b><small>cosine 0.917</small></span></div><div class="orbit-dot dot-a"></div><div class="orbit-dot dot-b"></div></div></section>
+  $('#page').innerHTML = `<section class="hero"><div class="hero-copy"><div class="eyebrow"><span class="live-dot"></span> AN INTERACTIVE VECTOR SEARCH ENGINE</div><h1>Search your data<br><em>by meaning.</em></h1><p class="hero-text">Turn a dataset into a searchable vector space. Choose the fields, create embeddings, and watch the C++ multi-probe bucket engine find nearby results in WebAssembly.</p><div class="hero-actions"><a class="primary-button" href="#search">Explore your data <span>↗</span></a><span class="privacy-note"><span class="lock">⌑</span> Your dataset stays in this browser</span></div><div class="hero-tags"><span>CSV</span><span>JSONL</span><span>PARQUET</span><i></i><span>C++ WebAssembly bucket search</span></div></div><div class="hero-art"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="cube"><div class="cube-face cube-front"><b>VECTOR</b><span>0.14</span><span>0.82</span><span>-0.31</span><span>…</span></div><div class="cube-face cube-side"></div><div class="cube-face cube-top"></div></div><div class="art-chip chip-embed"><span class="chip-icon">✳</span><span><b>EMBEDDING</b><small>384 dimensions</small></span></div><div class="art-chip chip-hash"><span class="chip-icon purple">⌗</span><span><b>BUCKET CODE</b><small>1011 0010 …</small></span></div><div class="art-chip chip-result"><span class="chip-icon green">↗</span><span><b>TOP MATCH</b><small>cosine 0.917</small></span></div><div class="orbit-dot dot-a"></div><div class="orbit-dot dot-b"></div></div></section>
     <section class="diagram-section"><div class="section-heading"><div><div class="eyebrow">INSIDE THE ENGINE</div><h2>Follow a query through the index</h2></div><p>Hover over the flow to trace each step. Click a stage to inspect how it works.</p></div><div class="diagram-card"><iframe id="flow-frame" src="/diagram.html" title="Interactive data flow through semantic search" loading="lazy"></iframe></div></section>
     <section class="steps"><article><span>01</span><h3>Bring a dataset</h3><p>Drop a CSV, JSONL, or Parquet file and choose which columns describe each record.</p></article><article><span>02</span><h3>Build the vector index</h3><p>The browser embeds each record, hashes vectors into buckets, and prepares nearby-bucket probes.</p></article><article><span>03</span><h3>Search by meaning</h3><p>Write a natural-language query, compare approximate results with exact cosine search, and inspect every field.</p></article></section>`;
   darkMode(localStorage.getItem('semantic-search-theme') === 'dark');
@@ -77,7 +77,8 @@ function renderSearch(): void {
 }
 
 async function loadFile(file: File): Promise<void> {
-  activeFile = file; rows = []; records = []; vectors = []; index = undefined; selectedText = []; idColumn = '';
+  destroyIndex(index); index = undefined;
+  activeFile = file; rows = []; records = []; vectors = undefined; selectedText = []; idColumn = '';
   $('#column-setup').innerHTML = '<span class="loading-pulse"></span> Reading dataset…';
   $('#file-summary').innerHTML = '';
   $('#build-status').setAttribute('hidden', '');
@@ -100,7 +101,7 @@ function showDatasetControls(): void {
   if (!selectedText.length) selectedText = columns.filter((col) => rows.some((row) => scalarMeaningful(row[col]))).slice(0, 1);
   idColumn = idColumn && columns.includes(idColumn) ? idColumn : suggestions.id;
   $('#file-summary').innerHTML = `<div class="file-chip"><span class="file-type">${escape(activeFile?.name.split('.').pop()?.toUpperCase())}</span><span><b>${escape(activeFile?.name)}</b><small>${rows.length.toLocaleString()} rows · ${columns.length} columns · ${bytes(activeFile?.size ?? 0)}</small></span><button id="clear-file" aria-label="Remove dataset">×</button></div><div class="preview-label">PREVIEW <span>first ${Math.min(3, rows.length)} rows</span></div><div class="preview-table"><table><thead><tr>${columns.slice(0, 5).map((col) => `<th>${escape(col)}</th>`).join('')}${columns.length > 5 ? '<th>…</th>' : ''}</tr></thead><tbody>${rows.slice(0, 3).map((row) => `<tr>${columns.slice(0, 5).map((col) => `<td>${escape(scalarMeaningful(row[col]).slice(0, 90))}</td>`).join('')}${columns.length > 5 ? '<td>…</td>' : ''}</tr>`).join('')}</tbody></table></div>`;
-  $('#clear-file').addEventListener('click', () => { activeFile = undefined; rows=[]; records=[]; vectors=[]; index=undefined; selectedText=[]; renderSearch(); });
+  $('#clear-file').addEventListener('click', () => { destroyIndex(index); index=undefined; activeFile = undefined; rows=[]; records=[]; vectors=undefined; selectedText=[]; renderSearch(); });
   $('#column-setup').classList.remove('empty-state');
   $('#column-setup').innerHTML = `<div class="field-label">TEXT FIELDS <span>We suggested likely description columns</span></div><div class="column-list">${columns.map((col) => `<label class="column-option"><input type="checkbox" data-text-column="${escape(col)}" ${selectedText.includes(col)?'checked':''}><span class="checkbox-mark"></span><span>${escape(col)}</span>${suggestions.text.includes(col)?'<i>suggested</i>':''}</label>`).join('')}</div><label class="field-label id-label" for="id-column">ID FIELD <span>Optional</span></label><select id="id-column"><option value="">Use row number</option>${columns.map((col) => `<option value="${escape(col)}" ${idColumn===col?'selected':''}>${escape(col)}</option>`).join('')}</select>`;
   document.querySelectorAll<HTMLInputElement>('[data-text-column]').forEach((input) => input.addEventListener('change', () => { selectedText = [...document.querySelectorAll<HTMLInputElement>('[data-text-column]:checked')].map((item) => item.dataset.textColumn!); invalidateBuiltIndex(); $('#build-button').toggleAttribute('disabled', !selectedText.length); }));
@@ -109,7 +110,7 @@ function showDatasetControls(): void {
 }
 
 function invalidateBuiltIndex(): void {
-  index = undefined; vectors = []; records = [];
+  destroyIndex(index); index = undefined; vectors = undefined; records = [];
   $('#search-workspace').setAttribute('hidden', '');
   $('#build-status').setAttribute('hidden', '');
   const button = $('#build-button') as HTMLButtonElement;
@@ -142,9 +143,7 @@ function getEmbedWorker(): Worker {
       } else if (event.data.type === 'done') {
         const done = event.data as Extract<EmbedResponse, { type: 'done' }>;
         pendingEmbeddings.delete(done.id);
-        const flat = new Float32Array(done.buffer);
-        const vectors = Array.from({ length: done.count }, (_, row) => flat.subarray(row * done.dimensions, (row + 1) * done.dimensions));
-        pending.resolve(vectors);
+        pending.resolve(new Float32Array(done.buffer));
       }
     });
     embedWorker.addEventListener('error', (event) => {
@@ -158,7 +157,7 @@ function getEmbedWorker(): Worker {
   return embedWorker;
 }
 
-function embed(texts: string[], progress?: (done: number, total: number, status?: string) => void): Promise<Vector[]> {
+function embed(texts: string[], progress?: (done: number, total: number, status?: string) => void): Promise<Float32Array> {
   const id = ++embedRequestId;
   return new Promise((resolve, reject) => {
     pendingEmbeddings.set(id, { resolve, reject, progress });
@@ -180,8 +179,12 @@ async function createIndex(): Promise<void> {
     });
     const embedMs = performance.now() - embedStarted;
     const indexStarted = performance.now();
-    index = buildIndex(vectors, (done, total) => setStatus(`Building 16 bucket tables · ${done.toLocaleString()} of ${total.toLocaleString()}`, 78 + 21 * done / total));
+    const dimensions = vectors.length / records.length;
+    index = await buildIndex(vectors, records.length, dimensions, (done, total) => {
+      setStatus(done ? 'Building C++ WebAssembly bucket index' : 'Loading C++ WebAssembly search engine', done ? 90 : 78);
+    });
     indexBuildMs = performance.now() - indexStarted;
+    vectors = undefined;
     embeddingMs = embedMs;
     setStatus('Index ready', 100);
     button.innerHTML = 'Index ready ✓';
@@ -198,10 +201,7 @@ let indexBuildMs = 0;
 function showIndexReady(): void {
   if (!index) return;
   $('#search-workspace').removeAttribute('hidden');
-  const vectorBytes = vectors.reduce((n, vector) => n + vector.byteLength, 0);
-  const hyperplaneBytes = index.planes.reduce((n, plane) => n + plane.byteLength, 0);
-  const quantizedBytes = index.quantized.byteLength + index.scales.byteLength;
-  $('#index-stats').innerHTML = `<div><b>${records.length.toLocaleString()}</b><small>records</small></div><div><b>${(vectors[0]?.length ?? 0)}</b><small>dimensions</small></div><div><b>${(indexBuildMs / 1000).toFixed(1)}s</b><small>index build</small></div><div><b>${bytes(vectorBytes + hyperplaneBytes + quantizedBytes)}</b><small>typed-array payload</small></div>`;
+  $('#index-stats').innerHTML = `<div><b>${records.length.toLocaleString()}</b><small>records</small></div><div><b>${index.dimensions}</b><small>dimensions</small></div><div><b>${(indexBuildMs / 1000).toFixed(1)}s</b><small>C++ index build</small></div><div title="Float vectors retained in WebAssembly, hyperplanes, bucket tables, int8 vectors and scales. Excludes model weights, records and allocator overhead."><b>${bytes(index.memoryBytes)}</b><small>C++ index payload</small></div>`;
   setStatus(`Ready · embedded in ${(embeddingMs / 1000).toFixed(1)} s · bucket index built in ${(indexBuildMs / 1000).toFixed(2)} s`, 100);
 }
 
@@ -213,7 +213,7 @@ async function runSearch(): Promise<void> {
   $('#search-summary').innerHTML = '<div class="searching">Embedding query and probing nearby buckets…</div>';
   try {
     const embeddedAt = performance.now();
-    const [queryVector] = await embed([query]);
+    const queryVector = await embed([query]);
     const queryEmbedMs = performance.now() - embeddedAt;
     const topK = Number(($('#top-k') as HTMLSelectElement).value);
     const probes = Number(($('#probe-count') as HTMLSelectElement).value);
@@ -223,7 +223,7 @@ async function runSearch(): Promise<void> {
     let exact: ReturnType<typeof exactSearch> | undefined;
     let exactMs = 0;
     if (($('#compare') as HTMLInputElement).checked) {
-      const exactStart = performance.now(); exact = exactSearch(vectors, queryVector, records, topK); exactMs = performance.now() - exactStart;
+      const exactStart = performance.now(); exact = exactSearch(index, queryVector, records, topK); exactMs = performance.now() - exactStart;
     }
     const recall = exact ? exact.filter((expected) => approximate.hits.some((hit) => hit.row === expected.row)).length / exact.length : null;
     $('#search-summary').innerHTML = `<div class="summary-strip"><div><b>${searchMs.toFixed(2)} ms</b><small>bucket search</small></div><div><b>${queryEmbedMs.toFixed(1)} ms</b><small>query embedding</small></div><div><b>${approximate.candidates.toLocaleString()}</b><small>${approximate.fallback?'exact fallback':'candidate rows scored'}</small></div>${exact ? `<div><b>${exactMs.toFixed(2)} ms</b><small>exact cosine</small></div><div><b>${(recall! * 100).toFixed(0)}%</b><small>recall@${topK} vs exact</small></div>` : ''}</div><p class="honesty-note">${exact ? 'Recall is overlap with this dataset’s exact cosine top results; it is not human relevance.' : 'Scores are cosine similarities. Enable “Compare with exact” to measure overlap with exact search.'}</p>`;

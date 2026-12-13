@@ -2,12 +2,33 @@ import type { SearchRecord } from './data';
 
 export type Vector = Float32Array;
 export type SearchHit = { record: SearchRecord; score: number; row: number };
-export type SearchEngine = {
-  vectors: Vector[]; tables: Map<number, number[]>[]; planes: Vector[]; bits: number; tableCount: number;
-  quantized: Int8Array; scales: Float32Array;
+
+type WasmModule = {
+  HEAPU8: Uint8Array;
+  HEAPU32: Uint32Array;
+  HEAPF32: Float32Array;
+  _malloc(bytes: number): number;
+  _free(pointer: number): void;
+  _bucket_create(vectors: number, count: number, dimensions: number, planes: number, tables: number, bits: number): number;
+  _bucket_destroy(handle: number): void;
+  _bucket_search(handle: number, query: number, k: number, probes: number, maxCandidates: number, rows: number, scores: number, candidates: number, fallback: number): number;
+  _bucket_exact_search(handle: number, query: number, k: number, rows: number, scores: number): number;
+  _bucket_vector_bytes(handle: number): number;
+  _bucket_hyperplane_bytes(handle: number): number;
+  _bucket_table_bytes(handle: number): number;
+  _bucket_quantized_bytes(handle: number): number;
 };
 
-// Keep the row-count rule used by the Python implementation.
+export type SearchEngine = {
+  wasm: WasmModule;
+  handle: number;
+  rows: number;
+  dimensions: number;
+  tables: number;
+  bits: number;
+  memoryBytes: number;
+};
+
 export function defaultBits(rows: number): number {
   return Math.min(20, Math.max(4, Math.round(Math.log2(Math.max(rows, 1))) - 6));
 }
@@ -18,134 +39,136 @@ function randomNormal(seed: number): () => number {
   return () => { const u = Math.max(uniform(), 1e-12); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * uniform()); };
 }
 
-function dot(a: Vector, b: Vector): number { let sum = 0; for (let i = 0; i < a.length; i++) sum += a[i] * b[i]; return sum; }
+let wasmPromise: Promise<WasmModule> | undefined;
 
-export function buildIndex(vectors: Vector[], onProgress: (done: number, total: number) => void): SearchEngine {
-  if (!vectors.length || !vectors[0]?.length) throw new Error('No embeddings were created.');
-  const tablesN = 16;
-  const bits = defaultBits(vectors.length);
-  const dimensions = vectors[0].length;
+async function loadWasm(): Promise<WasmModule> {
+  if (!wasmPromise) {
+    const base = new URL(import.meta.env.BASE_URL, document.baseURI);
+    const scriptUrl = new URL('wasm/cpp_bucket.js', base).href;
+    const wasmUrl = new URL('wasm/', base).href;
+    wasmPromise = (async () => {
+      const imported = await import(/* @vite-ignore */ scriptUrl) as { default: (options: { locateFile: (file: string) => string }) => Promise<WasmModule> };
+      return imported.default({ locateFile: (file) => new URL(file, wasmUrl).href });
+    })();
+  }
+  return wasmPromise;
+}
+
+function allocate(wasm: WasmModule, bytes: number): number {
+  const pointer = wasm._malloc(Math.max(bytes, 1));
+  if (!pointer) throw new Error(`Could not allocate ${bytes.toLocaleString()} bytes for the C++ search index.`);
+  return pointer;
+}
+
+export async function buildIndex(
+  vectors: Float32Array,
+  rowCount: number,
+  dimensions: number,
+  onProgress: (done: number, total: number) => void,
+): Promise<SearchEngine> {
+  if (!rowCount || !dimensions || vectors.length !== rowCount * dimensions) {
+    throw new Error('The embedding matrix has an invalid shape.');
+  }
+  const tableCount = 16;
+  const bits = defaultBits(rowCount);
+  const planes = new Float32Array(tableCount * bits * dimensions);
   const normal = randomNormal(1729);
-  const planes = Array.from({ length: tablesN * bits }, () => {
-    const plane = Float32Array.from({ length: dimensions }, normal);
-    let norm = Math.sqrt(dot(plane, plane));
-    if (!norm) norm = 1;
-    for (let d = 0; d < dimensions; d++) plane[d] /= norm;
-    return plane;
-  });
-  const tables = Array.from({ length: tablesN }, () => new Map<number, number[]>());
-  const quantized = new Int8Array(vectors.length * dimensions);
-  const scales = new Float32Array(vectors.length);
-  for (let row = 0; row < vectors.length; row++) {
-    const vector = vectors[row];
-    let maxAbs = 0;
-    for (let d = 0; d < dimensions; d++) maxAbs = Math.max(maxAbs, Math.abs(vector[d]));
-    const scale = maxAbs > 0 ? maxAbs / 127 : 1;
-    scales[row] = scale;
-    for (let d = 0; d < dimensions; d++) quantized[row * dimensions + d] = Math.round(vector[d] / scale);
-    for (let table = 0; table < tablesN; table++) {
-      let code = 0;
-      for (let bit = 0; bit < bits; bit++) if (dot(vector, planes[table * bits + bit]) >= 0) code |= (1 << bit);
-      const bucket = tables[table].get(code);
-      if (bucket) bucket.push(row); else tables[table].set(code, [row]);
+  for (let planeIndex = 0; planeIndex < tableCount * bits; planeIndex++) {
+    const offset = planeIndex * dimensions;
+    let normSquared = 0;
+    for (let d = 0; d < dimensions; d++) {
+      const value = normal();
+      planes[offset + d] = value;
+      normSquared += value * value;
     }
-    if (row % 128 === 0 || row + 1 === vectors.length) onProgress(row + 1, vectors.length);
+    const norm = Math.sqrt(normSquared) || 1;
+    for (let d = 0; d < dimensions; d++) planes[offset + d] /= norm;
   }
-  return { vectors, tables, planes, bits, tableCount: tablesN, quantized, scales };
+
+  onProgress(0, rowCount);
+  const wasm = await loadWasm();
+  const vectorPointer = allocate(wasm, vectors.byteLength);
+  const planePointer = allocate(wasm, planes.byteLength);
+  let handle = 0;
+  try {
+    wasm.HEAPF32.set(vectors, vectorPointer / Float32Array.BYTES_PER_ELEMENT);
+    wasm.HEAPF32.set(planes, planePointer / Float32Array.BYTES_PER_ELEMENT);
+    handle = wasm._bucket_create(vectorPointer, rowCount, dimensions, planePointer, tableCount, bits);
+    if (!handle) throw new Error('The C++ WebAssembly bucket index could not be constructed.');
+  } finally {
+    wasm._free(vectorPointer);
+    wasm._free(planePointer);
+  }
+  onProgress(rowCount, rowCount);
+  const memoryBytes = wasm._bucket_vector_bytes(handle) + wasm._bucket_hyperplane_bytes(handle) +
+    wasm._bucket_table_bytes(handle) + wasm._bucket_quantized_bytes(handle);
+  return { wasm, handle, rows: rowCount, dimensions, tables: tableCount, bits, memoryBytes };
 }
 
-type Probe = { cost: number; table: number; positions: number; last: number };
-function pop(heap: Probe[]): Probe | undefined {
-  if (!heap.length) return;
-  const first = heap[0], tail = heap.pop()!;
-  if (heap.length) {
-    let parent = 0;
-    while (true) {
-      let child = parent * 2 + 1;
-      if (child >= heap.length) break;
-      if (child + 1 < heap.length && heap[child + 1].cost < heap[child].cost) child++;
-      if (heap[child].cost >= tail.cost) break;
-      heap[parent] = heap[child]; parent = child;
-    }
-    heap[parent] = tail;
-  }
-  return first;
-}
-function push(heap: Probe[], value: Probe): void {
-  let i = heap.length; heap.push(value);
-  while (i) { const p = (i - 1) >> 1; if (heap[p].cost <= value.cost) break; heap[i] = heap[p]; i = p; }
-  heap[i] = value;
-}
-
-export function searchIndex(index: SearchEngine, query: Vector, records: SearchRecord[], topK: number, extraProbes: number): { hits: SearchHit[]; candidates: number; fallback: boolean } {
-  const { bits, tableCount, tables, planes, vectors } = index;
-  const rows = new Set<number>();
-  const codes = new Uint32Array(tableCount);
-  const orders: number[][] = [];
-  const costs: number[][] = [];
-  for (let table = 0; table < tableCount; table++) {
-    const order = Array.from({ length: bits }, (_, i) => i);
-    const localCosts = order.map((bit) => Math.abs(dot(query, planes[table * bits + bit])));
-    order.sort((a, b) => localCosts[a] - localCosts[b]);
-    orders.push(order); costs.push(order.map((bit) => localCosts[bit]));
-    let code = 0;
-    for (let bit = 0; bit < bits; bit++) if (dot(query, planes[table * bits + bit]) >= 0) code |= (1 << bit);
-    codes[table] = code;
-    for (const row of tables[table].get(code) ?? []) rows.add(row);
-  }
-  const heap: Probe[] = [];
-  for (let table = 0; table < tableCount; table++) push(heap, { cost: costs[table][0], table, positions: 1, last: 0 });
-  for (let probe = 0; probe < extraProbes && heap.length; probe++) {
-    const nextProbe = pop(heap)!;
-    const table = nextProbe.table, next = nextProbe.last + 1;
-    if (next < bits) {
-      const sortedCosts = costs[table];
-      push(heap, { cost: nextProbe.cost + sortedCosts[next], table, positions: nextProbe.positions | (1 << next), last: next });
-      push(heap, { cost: nextProbe.cost - sortedCosts[nextProbe.last] + sortedCosts[next], table, positions: (nextProbe.positions & ~(1 << nextProbe.last)) | (1 << next), last: next });
-    }
-    let flip = 0;
-    for (let p = nextProbe.positions; p; p &= p - 1) { const bitInOrder = 31 - Math.clz32(p & -p); flip |= 1 << orders[table][bitInOrder]; }
-    for (const row of tables[table].get(codes[table] ^ flip) ?? []) rows.add(row);
-  }
-  const fallback = rows.size < topK;
-  const candidates = fallback ? vectors.map((_, row) => row) : [...rows];
-  let shortlist: number[];
-  if (fallback) {
-    shortlist = candidates;
-  } else {
-    const dim = query.length;
-    let qmax = 0;
-    for (const value of query) qmax = Math.max(qmax, Math.abs(value));
-    const qscale = qmax > 0 ? qmax / 127 : 1;
-    const query8 = Int8Array.from(query, (value) => Math.round(value / qscale));
-    type Approx = { row: number; score: number };
-    const heap: Approx[] = [];
-    const limit = Math.max(topK, 64);
-    const worse = (a: Approx, b: Approx) => a.score < b.score || (a.score === b.score && a.row > b.row);
-    const better = (a: Approx, b: Approx) => a.score > b.score || (a.score === b.score && a.row < b.row);
-    const offer = (entry: Approx) => {
-      if (heap.length < limit) {
-        let i = heap.length; heap.push(entry);
-        while (i) { const parent = (i - 1) >> 1; if (!worse(heap[i], heap[parent])) break; [heap[i], heap[parent]] = [heap[parent], heap[i]]; i = parent; }
-      } else if (better(entry, heap[0])) {
-        heap[0] = entry;
-        let parent = 0;
-        while (true) { let child = parent * 2 + 1; if (child >= heap.length) break; if (child + 1 < heap.length && worse(heap[child + 1], heap[child])) child++; if (!worse(heap[child], heap[parent])) break; [heap[child], heap[parent]] = [heap[parent], heap[child]]; parent = child; }
-      }
+function withSearchBuffers<T>(
+  index: SearchEngine,
+  query: Vector,
+  k: number,
+  search: (queryPointer: number, rowPointer: number, scorePointer: number) => T,
+): { value: T; rows: Uint32Array; scores: Float32Array } {
+  if (query.length !== index.dimensions) throw new Error(`Query must have ${index.dimensions} dimensions.`);
+  const { wasm } = index;
+  const resultCount = Math.min(k, index.rows);
+  let queryPointer = 0, rowPointer = 0, scorePointer = 0;
+  try {
+    queryPointer = allocate(wasm, query.byteLength);
+    rowPointer = allocate(wasm, resultCount * Uint32Array.BYTES_PER_ELEMENT);
+    scorePointer = allocate(wasm, resultCount * Float32Array.BYTES_PER_ELEMENT);
+    wasm.HEAPF32.set(query, queryPointer / Float32Array.BYTES_PER_ELEMENT);
+    const value = search(queryPointer, rowPointer, scorePointer);
+    const count = Number(value);
+    if (count < 0) throw new Error('The C++ WebAssembly search failed.');
+    return {
+      value,
+      rows: wasm.HEAPU32.slice(rowPointer / Uint32Array.BYTES_PER_ELEMENT, rowPointer / Uint32Array.BYTES_PER_ELEMENT + count),
+      scores: wasm.HEAPF32.slice(scorePointer / Float32Array.BYTES_PER_ELEMENT, scorePointer / Float32Array.BYTES_PER_ELEMENT + count),
     };
-    for (const row of candidates) {
-      let score = 0; const offset = row * dim;
-      for (let d = 0; d < dim; d++) score += query8[d] * index.quantized[offset + d];
-      offer({ row, score: score * index.scales[row] });
-    }
-    shortlist = heap.map((entry) => entry.row);
+  } finally {
+    if (queryPointer) wasm._free(queryPointer);
+    if (rowPointer) wasm._free(rowPointer);
+    if (scorePointer) wasm._free(scorePointer);
   }
-  const hits = shortlist.map((row) => ({ row, score: dot(vectors[row], query), record: records[row] }));
-  hits.sort((a, b) => b.score - a.score || a.row - b.row);
-  return { hits: hits.slice(0, topK), candidates: candidates.length, fallback };
 }
 
-export function exactSearch(vectors: Vector[], query: Vector, records: SearchRecord[], topK: number): SearchHit[] {
-  return vectors.map((vector, row) => ({ row, score: dot(vector, query), record: records[row] }))
-    .sort((a, b) => b.score - a.score || a.row - b.row).slice(0, topK);
+export function searchIndex(
+  index: SearchEngine,
+  query: Vector,
+  records: SearchRecord[],
+  topK: number,
+  extraProbes: number,
+): { hits: SearchHit[]; candidates: number; fallback: boolean } {
+  if (topK < 1 || extraProbes < 0) throw new Error('top-k must be positive and probes cannot be negative.');
+  const wasm = index.wasm;
+  let candidatePointer = 0, fallbackPointer = 0;
+  try {
+    candidatePointer = allocate(wasm, Uint32Array.BYTES_PER_ELEMENT);
+    fallbackPointer = allocate(wasm, Uint32Array.BYTES_PER_ELEMENT);
+    const result = withSearchBuffers(index, query, topK, (queryPointer, rowPointer, scorePointer) =>
+      wasm._bucket_search(index.handle, queryPointer, topK, extraProbes, 0, rowPointer, scorePointer, candidatePointer, fallbackPointer));
+    const candidateIndex = candidatePointer / Uint32Array.BYTES_PER_ELEMENT;
+    const fallbackIndex = fallbackPointer / Uint32Array.BYTES_PER_ELEMENT;
+    const candidates = wasm.HEAPU32[candidateIndex];
+    const fallback = wasm.HEAPU32[fallbackIndex] !== 0;
+    const hits = Array.from(result.rows, (row, i) => ({ row, score: result.scores[i], record: records[row] }));
+    return { hits, candidates, fallback };
+  } finally {
+    if (candidatePointer) wasm._free(candidatePointer);
+    if (fallbackPointer) wasm._free(fallbackPointer);
+  }
+}
+
+export function exactSearch(index: SearchEngine, query: Vector, records: SearchRecord[], topK: number): SearchHit[] {
+  if (topK < 1) throw new Error('top-k must be positive.');
+  const result = withSearchBuffers(index, query, topK, (queryPointer, rowPointer, scorePointer) =>
+    index.wasm._bucket_exact_search(index.handle, queryPointer, topK, rowPointer, scorePointer));
+  return Array.from(result.rows, (row, i) => ({ row, score: result.scores[i], record: records[row] }));
+}
+
+export function destroyIndex(index: SearchEngine | undefined): void {
+  if (index) index.wasm._bucket_destroy(index.handle);
 }
