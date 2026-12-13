@@ -5,6 +5,7 @@ RUN mkdir -p /out && em++ bucket_index.cpp wasm_bindings.cpp \
     -std=c++20 -O3 -msimd128 -fexceptions \
     -s DISABLE_EXCEPTION_CATCHING=0 \
     -s MODULARIZE=1 -s EXPORT_ES6=1 \
+    -s EXPORTED_RUNTIME_METHODS='["HEAPU8","HEAPU32","HEAPF32"]' \
     -s ENVIRONMENT=web,worker \
     -s ALLOW_MEMORY_GROWTH=1 -s MAXIMUM_MEMORY=4294967296 \
     -s INITIAL_MEMORY=67108864 \
@@ -28,4 +29,5 @@ COPY --from=build /app/web/dist ./dist
 COPY web/server.mjs ./server.mjs
 EXPOSE 10000
 CMD ["node", "server.mjs"]
+
 
