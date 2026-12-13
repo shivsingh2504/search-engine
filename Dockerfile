@@ -1,7 +1,7 @@
 FROM emscripten/emsdk:7.0.5 AS wasm-build
 WORKDIR /src
 COPY cpp/bucket_index.hpp cpp/bucket_index.cpp cpp/wasm_bindings.cpp ./
-RUN mkdir -p /out && emcc bucket_index.cpp wasm_bindings.cpp \
+RUN mkdir -p /out && em++ bucket_index.cpp wasm_bindings.cpp \
     -std=c++20 -O3 -msimd128 -fexceptions \
     -s DISABLE_EXCEPTION_CATCHING=0 \
     -s MODULARIZE=1 -s EXPORT_ES6=1 \
@@ -28,3 +28,4 @@ COPY --from=build /app/web/dist ./dist
 COPY web/server.mjs ./server.mjs
 EXPOSE 10000
 CMD ["node", "server.mjs"]
+
