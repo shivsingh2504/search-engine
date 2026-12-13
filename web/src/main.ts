@@ -79,6 +79,9 @@ function renderSearch(): void {
 async function loadFile(file: File): Promise<void> {
   destroyIndex(index); index = undefined;
   activeFile = file; rows = []; records = []; vectors = undefined; selectedText = []; idColumn = '';
+  const buildButton = $('#build-button') as HTMLButtonElement;
+  buildButton.disabled = true;
+  buildButton.innerHTML = 'Create embeddings &amp; build index <span>→</span>';
   $('#column-setup').innerHTML = '<span class="loading-pulse"></span> Reading dataset…';
   $('#file-summary').innerHTML = '';
   $('#build-status').setAttribute('hidden', '');
