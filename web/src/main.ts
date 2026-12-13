@@ -2,9 +2,14 @@ import { makeRecords, readDataset, suggestColumns, type Row, type SearchRecord }
 import { buildIndex, exactSearch, searchIndex, type SearchEngine, type Vector } from './engine';
 import './style.css';
 
-type Embedder = (texts: string | string[], options?: Record<string, unknown>) => Promise<{ data: ArrayLike<number>; dims: number[] }>;
-let embedderPromise: Promise<Embedder> | undefined;
-let embedder: Embedder | undefined;
+type EmbedResponse = { id: number; type: 'status'; message: string } |
+  { id: number; type: 'progress'; done: number; total: number } |
+  { id: number; type: 'done'; buffer: ArrayBuffer; count: number; dimensions: number } |
+  { id: number; type: 'error'; message: string };
+type PendingEmbed = { resolve: (vectors: Vector[]) => void; reject: (error: Error) => void; progress?: (done: number, total: number, status?: string) => void };
+let embedWorker: Worker | undefined;
+let embedRequestId = 0;
+const pendingEmbeddings = new Map<number, PendingEmbed>();
 let rows: Row[] = [];
 let records: SearchRecord[] = [];
 let vectors: Vector[] = [];
@@ -118,35 +123,47 @@ function scalarMeaningful(value: unknown): string {
   return String(value).trim();
 }
 
-async function getEmbedder(): Promise<Embedder> {
-  if (!embedderPromise) {
-    const { env, pipeline } = await import('@huggingface/transformers');
-    env.allowLocalModels = false;
-    env.useBrowserCache = true;
-    const createPipeline = pipeline as unknown as (task: string, model: string, options: { dtype: string }) => Promise<Embedder>;
-    embedderPromise = createPipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', { dtype: 'q8' });
-  }
-  return embedderPromise;
-}
-
 function setStatus(message: string, percent: number): void {
   const box = $('#build-status'); box.removeAttribute('hidden');
   box.innerHTML = `<div class="status-top"><span class="loading-pulse"></span><span>${escape(message)}</span><b>${Math.round(percent)}%</b></div><div class="progress-track"><i style="width:${Math.max(0,Math.min(100,percent))}%"></i></div>`;
 }
 
-async function embed(texts: string[], progress?: (done: number, total: number) => void): Promise<Vector[]> {
-  const model = embedder ?? await getEmbedder(); embedder = model;
-  const output: Vector[] = [];
-  const chunkSize = 12;
-  for (let start = 0; start < texts.length; start += chunkSize) {
-    const batch = texts.slice(start, start + chunkSize);
-    const tensor = await model(batch, { pooling: 'mean', normalize: true });
-    const dim = tensor.dims.at(-1)!;
-    for (let i = 0; i < batch.length; i++) output.push(Float32Array.from(Array.from(tensor.data).slice(i * dim, (i + 1) * dim)));
-    progress?.(Math.min(start + batch.length, texts.length), texts.length);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+function getEmbedWorker(): Worker {
+  if (!embedWorker) {
+    embedWorker = new Worker(new URL('./embed.worker.ts', import.meta.url), { type: 'module' });
+    embedWorker.addEventListener('message', (event: MessageEvent<EmbedResponse>) => {
+      const pending = pendingEmbeddings.get(event.data.id);
+      if (!pending) return;
+      if (event.data.type === 'status') pending.progress?.(0, 0, event.data.message);
+      else if (event.data.type === 'progress') pending.progress?.(event.data.done, event.data.total);
+      else if (event.data.type === 'error') {
+        pendingEmbeddings.delete(event.data.id);
+        pending.reject(new Error(event.data.message));
+      } else if (event.data.type === 'done') {
+        const done = event.data as Extract<EmbedResponse, { type: 'done' }>;
+        pendingEmbeddings.delete(done.id);
+        const flat = new Float32Array(done.buffer);
+        const vectors = Array.from({ length: done.count }, (_, row) => flat.subarray(row * done.dimensions, (row + 1) * done.dimensions));
+        pending.resolve(vectors);
+      }
+    });
+    embedWorker.addEventListener('error', (event) => {
+      const error = new Error(event.message || 'The embedding worker stopped unexpectedly.');
+      for (const pending of pendingEmbeddings.values()) pending.reject(error);
+      pendingEmbeddings.clear();
+      embedWorker?.terminate();
+      embedWorker = undefined;
+    });
   }
-  return output;
+  return embedWorker;
+}
+
+function embed(texts: string[], progress?: (done: number, total: number, status?: string) => void): Promise<Vector[]> {
+  const id = ++embedRequestId;
+  return new Promise((resolve, reject) => {
+    pendingEmbeddings.set(id, { resolve, reject, progress });
+    getEmbedWorker().postMessage({ id, texts });
+  });
 }
 
 async function createIndex(): Promise<void> {
@@ -157,7 +174,10 @@ async function createIndex(): Promise<void> {
   setStatus('Loading embedding model (first use downloads it to this browser)', 2);
   const embedStarted = performance.now();
   try {
-    vectors = await embed(records.map((record) => record.text), (done, total) => setStatus(`Embedding records · ${done.toLocaleString()} of ${total.toLocaleString()}`, 5 + 72 * done / total));
+    vectors = await embed(records.map((record) => record.text), (done, total, status) => {
+      if (status) setStatus(status, 3);
+      else setStatus(`Embedding records · ${done.toLocaleString()} of ${total.toLocaleString()}`, 5 + 72 * done / total);
+    });
     const embedMs = performance.now() - embedStarted;
     const indexStarted = performance.now();
     index = buildIndex(vectors, (done, total) => setStatus(`Building 16 bucket tables · ${done.toLocaleString()} of ${total.toLocaleString()}`, 78 + 21 * done / total));
