@@ -59,11 +59,13 @@ function renderHome(): void {
 }
 
 function renderSearch(): void {
-  $('#page').innerHTML = `<section class="search-page"><div class="page-intro"><div class="eyebrow">YOUR DATA, YOUR SEARCH</div><h1>Search your dataset</h1><p>Add a dataset, choose the fields that describe each row, create its embeddings, then search in plain language.</p></div><div class="workspace-grid"><section class="panel upload-panel"><div class="panel-title"><span class="step-number">1</span><div><h2>Add a dataset</h2><p>CSV · JSONL · Parquet</p></div></div><div id="dropzone" class="dropzone" role="button" tabindex="0"><div class="upload-icon">↑</div><strong>Drop your dataset here</strong><span>or <button id="browse" class="text-button">browse files</button></span><small>Files are read locally by your browser.</small><input id="file-input" type="file" accept=".csv,.jsonl,.parquet" hidden></div><div id="file-summary"></div></section><section class="panel setup-panel"><div class="panel-title"><span class="step-number">2</span><div><h2>Choose what to search</h2><p>Select descriptive fields to embed together</p></div></div><div id="column-setup" class="column-setup empty-state"><span class="empty-symbol">⌁</span><span>Your columns will appear after you add a dataset.</span></div><button id="build-button" class="primary-button full" disabled>Create embeddings &amp; build index <span>→</span></button><div class="model-note"><span>✳</span> Embeddings run in your browser using MiniLM. The model is downloaded the first time you build.</div></section></div><section id="build-status" class="build-status" hidden></section><section id="search-workspace" class="panel search-panel" hidden><div class="panel-title"><span class="step-number">3</span><div><h2>Search</h2><p>Describe what you are looking for</p></div><div class="index-stats" id="index-stats"></div></div><form id="query-form" class="query-form"><div class="query-input-wrap"><span>⌕</span><input id="query" placeholder="e.g. waterproof backpack for hiking" autocomplete="off" required></div><div class="search-controls"><label>Results<select id="top-k">${[5,10,20,50].map((n)=>`<option value="${n}" ${n===10?'selected':''}>${n}</option>`).join('')}</select></label><label>Bucket probes<select id="probe-count">${[64,256,1024,2048,4096].map((n)=>`<option value="${n}" ${n===2048?'selected':''}>${n.toLocaleString()}</option>`).join('')}</select></label><label class="toggle-line"><input type="checkbox" id="compare" checked><span>Compare with exact</span></label><button class="primary-button search-button" type="submit">Search <span>↗</span></button></div></form><div id="search-summary"></div><div id="results"></div></section><div class="privacy-footer">⌑ <span>Dataset rows and embeddings are processed on this device. The embedding model is fetched from Hugging Face when needed.</span></div></section>`;
+  $('#page').innerHTML = `<section class="search-page"><div class="page-intro"><div class="eyebrow">YOUR DATA, YOUR SEARCH</div><h1>Search your dataset</h1><p>Add a dataset, choose the fields that describe each row, create its embeddings, then search in plain language.</p></div><div class="workspace-grid"><section class="panel upload-panel"><div class="panel-title"><span class="step-number">1</span><div><h2>Add a dataset</h2><p>CSV · JSONL · Parquet</p></div></div><div id="dropzone" class="dropzone" role="button" tabindex="0"><div class="upload-icon">↑</div><strong>Drop your dataset here</strong><span>or <button id="browse" class="text-button">browse files</button></span><small>Files are read locally by your browser.</small><input id="file-input" type="file" accept=".csv,.jsonl,.parquet" hidden></div><div class="sample-option"><span>Don’t have a dataset handy?</span><button id="amazon-sample" class="sample-button" type="button">Try the Amazon sample <small>2,000 products</small></button></div><div id="file-summary"></div></section><section class="panel setup-panel"><div class="panel-title"><span class="step-number">2</span><div><h2>Choose what to search</h2><p>Select descriptive fields to embed together</p></div></div><div id="column-setup" class="column-setup empty-state"><span class="empty-symbol">⌁</span><span>Your columns will appear after you add a dataset.</span></div><button id="build-button" class="primary-button full" disabled>Create embeddings &amp; build index <span>→</span></button><div class="model-note"><span>✳</span> Embeddings run in your browser using MiniLM. The model is downloaded the first time you build.</div></section></div><section id="build-status" class="build-status" hidden></section><section id="search-workspace" class="panel search-panel" hidden><div class="panel-title"><span class="step-number">3</span><div><h2>Search</h2><p>Describe what you are looking for</p></div><div class="index-stats" id="index-stats"></div></div><form id="query-form" class="query-form"><div class="query-input-wrap"><span>⌕</span><input id="query" placeholder="e.g. waterproof backpack for hiking" autocomplete="off" required></div><div class="search-controls"><label>Results<select id="top-k">${[5,10,20,50].map((n)=>`<option value="${n}" ${n===10?'selected':''}>${n}</option>`).join('')}</select></label><label>Bucket probes<select id="probe-count">${[64,256,1024,2048,4096].map((n)=>`<option value="${n}" ${n===2048?'selected':''}>${n.toLocaleString()}</option>`).join('')}</select></label><label class="toggle-line"><input type="checkbox" id="compare" checked><span>Compare with exact</span></label><button class="primary-button search-button" type="submit">Search <span>↗</span></button></div></form><div id="search-summary"></div><div id="results"></div></section><div class="privacy-footer">⌑ <span>Dataset rows and embeddings are processed on this device. The embedding model is fetched from Hugging Face when needed.</span></div></section>`;
   $('#build-button').addEventListener('click', () => void createIndex());
   const drop = $('#dropzone');
   const fileInput = $('#file-input') as HTMLInputElement;
   $('#browse').addEventListener('click', (event) => { event.stopPropagation(); fileInput.click(); });
+  const sampleButton = $('#amazon-sample') as HTMLButtonElement;
+  sampleButton.addEventListener('click', () => void loadAmazonSample(sampleButton));
   drop.addEventListener('click', () => fileInput.click());
   drop.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') fileInput.click(); });
   fileInput.addEventListener('change', () => { if (fileInput.files?.[0]) void loadFile(fileInput.files[0]); });
@@ -74,6 +76,23 @@ function renderSearch(): void {
   darkMode(localStorage.getItem('semantic-search-theme') === 'dark');
   if (activeFile && rows.length) showDatasetControls();
   if (index) showIndexReady();
+}
+
+async function loadAmazonSample(button: HTMLButtonElement): Promise<void> {
+  button.disabled = true;
+  button.textContent = 'Loading Amazon sample…';
+  try {
+    const sampleUrl = new URL(`${import.meta.env.BASE_URL}samples/amazon_products.parquet`, document.baseURI);
+    const response = await fetch(sampleUrl);
+    if (!response.ok) throw new Error(`Could not load the Amazon sample (HTTP ${response.status}).`);
+    const sample = new File([await response.blob()], 'amazon_products.parquet', { type: 'application/octet-stream' });
+    await loadFile(sample);
+  } catch (error) {
+    $('#column-setup').innerHTML = `<div class="error-box">${escape(error instanceof Error ? error.message : error)}</div>`;
+  } finally {
+    button.disabled = false;
+    button.innerHTML = 'Try the Amazon sample <small>2,000 products</small>';
+  }
 }
 
 async function loadFile(file: File): Promise<void> {

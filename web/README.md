@@ -2,6 +2,8 @@
 
 This is the static browser version of the dataset search interface. It accepts CSV, JSONL, and Parquet files, suggests text and ID columns, runs `all-MiniLM-L6-v2` embeddings in the browser, builds a multi-table random-hyperplane bucket index, and returns cosine-ranked results with the original metadata. The optional exact comparison reports overlap with exact cosine top-k on the same uploaded dataset.
 
+Visitors can upload their own file or choose the bundled 2,000-product Amazon Parquet sample from the search page to try the full workflow without preparing a dataset.
+
 The browser downloads the quantized embedding model from Hugging Face the first time someone builds an index. A Web Worker runs embedding inference so long builds do not block page interactions. The dataset and query text are processed locally; only model files are fetched. Device memory and speed limit practical dataset size. Browser data and indices are in memory for the current tab and disappear on reload.
 
 The browser runs the same `cpp/bucket_index.cpp` implementation compiled to WebAssembly by Emscripten. Generated `cpp_bucket.js` and `cpp_bucket.wasm` files are checked in under `public/wasm` so local Vite development works without installing Emscripten; the Docker build regenerates them from the C++ sources. The browser prepares embeddings and random hyperplanes, then the C++ WebAssembly module builds bucket codes, probes buckets, scores the int8 candidate vectors, reranks with retained float vectors, and performs the optional exact-search comparison. The native pybind11 extension remains available to the Python app and benchmark. No uploaded dataset or query text is sent to the Render service.
