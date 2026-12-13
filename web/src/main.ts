@@ -244,7 +244,7 @@ function renderResults(hits: { record: SearchRecord; score: number; row: number 
     const imageUrl = findImageUrl(record.metadata);
     const image = imageUrl ? `<img class="result-image" src="${escape(imageUrl)}" alt="" loading="lazy" onerror="this.remove()">` : '';
     const meta = Object.entries(record.metadata).filter(([key, value]) => key !== titleKey && key.toLowerCase() !== 'text' && value !== null && value !== '').slice(0, 6).map(([key, value]) => `<span><b>${escape(key)}:</b> ${escape(scalarMeaningful(value).slice(0, 100))}</span>`).join('');
-    const allFields = escape(JSON.stringify(record.metadata, null, 2));
+    const allFields = escape(JSON.stringify(record.metadata, (_key, value) => typeof value === 'bigint' ? value.toString() : value, 2));
     return `<article class="result-card">${image}<div class="result-content"><div class="result-rank">${String(i + 1).padStart(2, '0')} <span>ROW ${row + 1}</span></div><h4>${escape(title.slice(0, 180))}</h4><p>${escape(record.text.slice(0, 440))}${record.text.length > 440 ? '…' : ''}</p><div class="result-meta">${meta}</div><details class="all-fields"><summary>All fields</summary><pre>${allFields}</pre></details></div><div class="result-score"><small>COSINE</small><b>${score.toFixed(3)}</b><i><em style="width:${Math.max(4,Math.min(100,score*100))}%"></em></i></div></article>`;
   }).join('')}`;
 }
