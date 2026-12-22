@@ -1,0 +1,11 @@
+{
+  "model": "sentence-transformers/all-MiniLM-L6-v2",
+  "rows": 2000,
+  "dimensions": 384,
+  "text_columns": [
+    "title",
+    "features"
+  ],
+  "dtype": "float32-le",
+  "file": "amazon_product_embeddings.f32"
+}

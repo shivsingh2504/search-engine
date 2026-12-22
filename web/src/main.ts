@@ -18,6 +18,8 @@ let columns: string[] = [];
 let selectedText: string[] = [];
 let idColumn = '';
 let activeFile: File | undefined;
+let bundledAmazonVectors: Float32Array | undefined;
+let bundledAmazonTextColumns: string[] = [];
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const root = $('#root');
@@ -59,7 +61,8 @@ function renderHome(): void {
 }
 
 function renderSearch(): void {
-  $('#page').innerHTML = `<section class="search-page"><div class="page-intro"><div class="eyebrow">YOUR DATA, YOUR SEARCH</div><h1>Search your dataset</h1><p>Add a dataset, choose the fields that describe each row, create its embeddings, then search in plain language.</p></div><div class="workspace-grid"><section class="panel upload-panel"><div class="panel-title"><span class="step-number">1</span><div><h2>Add a dataset</h2><p>CSV · JSONL · Parquet</p></div></div><div id="dropzone" class="dropzone" role="button" tabindex="0"><div class="upload-icon">↑</div><strong>Drop your dataset here</strong><span>or <button id="browse" class="text-button">browse files</button></span><small>Files are read locally by your browser.</small><input id="file-input" type="file" accept=".csv,.jsonl,.parquet" hidden></div><div class="sample-option"><span>Don’t have a dataset handy?</span><button id="amazon-sample" class="sample-button" type="button">Try the Amazon sample <small>2,000 products</small></button></div><div id="file-summary"></div></section><section class="panel setup-panel"><div class="panel-title"><span class="step-number">2</span><div><h2>Choose what to search</h2><p>Select descriptive fields to embed together</p></div></div><div id="column-setup" class="column-setup empty-state"><span class="empty-symbol">⌁</span><span>Your columns will appear after you add a dataset.</span></div><button id="build-button" class="primary-button full" disabled>Create embeddings &amp; build index <span>→</span></button><div class="model-note"><span>✳</span> Embeddings run in your browser using MiniLM. The model is downloaded the first time you build.</div></section></div><section id="build-status" class="build-status" hidden></section><section id="search-workspace" class="panel search-panel" hidden><div class="panel-title"><span class="step-number">3</span><div><h2>Search</h2><p>Describe what you are looking for</p></div><div class="index-stats" id="index-stats"></div></div><form id="query-form" class="query-form"><div class="query-input-wrap"><span>⌕</span><input id="query" placeholder="e.g. waterproof backpack for hiking" autocomplete="off" required></div><div class="search-controls"><label>Results<select id="top-k">${[5,10,20,50].map((n)=>`<option value="${n}" ${n===10?'selected':''}>${n}</option>`).join('')}</select></label><label>Bucket probes<select id="probe-count">${[64,256,1024,2048,4096].map((n)=>`<option value="${n}" ${n===2048?'selected':''}>${n.toLocaleString()}</option>`).join('')}</select></label><label class="toggle-line"><input type="checkbox" id="compare" checked><span>Compare with exact</span></label><button class="primary-button search-button" type="submit">Search <span>↗</span></button></div></form><div id="search-summary"></div><div id="results"></div></section><div class="privacy-footer">⌑ <span>Dataset rows and embeddings are processed on this device. The embedding model is fetched from Hugging Face when needed.</span></div></section>`;
+  const defaultProbeCount = (index?.rows ?? rows.length) >= 1_000_000 ? 2048 : 16;
+  $('#page').innerHTML = `<section class="search-page"><div class="page-intro"><div class="eyebrow">YOUR DATA, YOUR SEARCH</div><h1>Search your dataset</h1><p>Add a dataset, choose the fields that describe each row, create its embeddings, then search in plain language.</p></div><div class="workspace-grid"><section class="panel upload-panel"><div class="panel-title"><span class="step-number">1</span><div><h2>Add a dataset</h2><p>CSV · JSONL · Parquet</p></div></div><div id="dropzone" class="dropzone" role="button" tabindex="0"><div class="upload-icon">↑</div><strong>Drop your dataset here</strong><span>or <button id="browse" class="text-button">browse files</button></span><small>Files are read locally by your browser.</small><input id="file-input" type="file" accept=".csv,.jsonl,.parquet" hidden></div><div class="sample-option"><span>Don’t have a dataset handy?</span><button id="amazon-sample" class="sample-button" type="button">Try the Amazon sample <small>2,000 products · prepared vectors</small></button></div><div id="file-summary"></div></section><section class="panel setup-panel"><div class="panel-title"><span class="step-number">2</span><div><h2>Choose what to search</h2><p>Select descriptive fields to embed together</p></div></div><div id="column-setup" class="column-setup empty-state"><span class="empty-symbol">⌁</span><span>Your columns will appear after you add a dataset.</span></div><button id="build-button" class="primary-button full" disabled>Create embeddings &amp; build index <span>→</span></button><div class="model-note"><span>✳</span> Your uploads are embedded in-browser with MiniLM; first use downloads the model. The Amazon sample includes prepared title and feature vectors.</div></section></div><section id="build-status" class="build-status" hidden></section><section id="search-workspace" class="panel search-panel" hidden><div class="panel-title"><span class="step-number">3</span><div><h2>Search</h2><p>Describe what you are looking for</p></div><div class="index-stats" id="index-stats"></div></div><form id="query-form" class="query-form"><div class="query-input-wrap"><span>⌕</span><input id="query" placeholder="e.g. waterproof backpack for hiking" autocomplete="off" required></div><div class="search-controls"><label>Results<select id="top-k">${[5,10,20,50].map((n)=>`<option value="${n}" ${n===10?'selected':''}>${n}</option>`).join('')}</select></label><label>Bucket probes<select id="probe-count">${[16,32,64,128,256,512,1024,2048,4096].map((n)=>`<option value="${n}" ${n===defaultProbeCount?'selected':''}>${n.toLocaleString()}</option>`).join('')}</select></label><label class="toggle-line"><input type="checkbox" id="compare" checked><span>Compare with exact</span></label><button class="primary-button search-button" type="submit">Search <span>↗</span></button></div></form><div id="search-summary"></div><div id="results"></div></section><div class="privacy-footer">⌑ <span>Dataset rows and embeddings are processed on this device. The embedding model is fetched from Hugging Face when needed.</span></div></section>`;
   $('#build-button').addEventListener('click', () => void createIndex());
   const drop = $('#dropzone');
   const fileInput = $('#file-input') as HTMLInputElement;
@@ -82,21 +85,41 @@ async function loadAmazonSample(button: HTMLButtonElement): Promise<void> {
   button.disabled = true;
   button.textContent = 'Loading Amazon sample…';
   try {
-    const sampleUrl = new URL(`${import.meta.env.BASE_URL}samples/amazon_products.parquet`, document.baseURI);
-    const response = await fetch(sampleUrl);
-    if (!response.ok) throw new Error(`Could not load the Amazon sample (HTTP ${response.status}).`);
-    const sample = new File([await response.blob()], 'amazon_products.parquet', { type: 'application/octet-stream' });
-    await loadFile(sample);
+    const sampleBase = new URL(`${import.meta.env.BASE_URL}samples/`, document.baseURI);
+    const [dataResponse, manifestResponse] = await Promise.all([
+      fetch(new URL('amazon_products.parquet', sampleBase)),
+      fetch(new URL('amazon_product_embeddings.json', sampleBase)),
+    ]);
+    if (!dataResponse.ok) throw new Error(`Could not load the Amazon sample (HTTP ${dataResponse.status}).`);
+    if (!manifestResponse.ok) throw new Error(`Could not load the Amazon embedding manifest (HTTP ${manifestResponse.status}).`);
+    const manifest = await manifestResponse.json() as { rows: number; dimensions: number; text_columns: string[]; file: string };
+    const [dataBlob, vectorResponse] = await Promise.all([
+      dataResponse.blob(), fetch(new URL(manifest.file, sampleBase)),
+    ]);
+    if (!vectorResponse.ok) throw new Error(`Could not load prepared product vectors (HTTP ${vectorResponse.status}).`);
+    const vectorBytes = await vectorResponse.arrayBuffer();
+    if (vectorBytes.byteLength !== manifest.rows * manifest.dimensions * Float32Array.BYTES_PER_ELEMENT) {
+      throw new Error('The bundled Amazon vectors do not match their manifest.');
+    }
+    const sample = new File([dataBlob], 'amazon_products.parquet', { type: 'application/octet-stream' });
+    await loadFile(sample, {
+      vectors: new Float32Array(vectorBytes),
+      rows: manifest.rows,
+      dimensions: manifest.dimensions,
+      textColumns: manifest.text_columns,
+    });
   } catch (error) {
     $('#column-setup').innerHTML = `<div class="error-box">${escape(error instanceof Error ? error.message : error)}</div>`;
   } finally {
     button.disabled = false;
-    button.innerHTML = 'Try the Amazon sample <small>2,000 products</small>';
+    button.innerHTML = 'Try the Amazon sample <small>2,000 products · prepared vectors</small>';
   }
 }
 
-async function loadFile(file: File): Promise<void> {
+async function loadFile(file: File, prepared?: { vectors: Float32Array; rows: number; dimensions: number; textColumns: string[] }): Promise<void> {
   destroyIndex(index); index = undefined;
+  bundledAmazonVectors = prepared?.vectors;
+  bundledAmazonTextColumns = prepared?.textColumns ?? [];
   activeFile = file; rows = []; records = []; vectors = undefined; selectedText = []; idColumn = '';
   const buildButton = $('#build-button') as HTMLButtonElement;
   buildButton.disabled = true;
@@ -108,8 +131,12 @@ async function loadFile(file: File): Promise<void> {
   try {
     const loaded = await readDataset(file);
     if (!loaded.length) throw new Error('The file has no data rows.');
+    if (prepared && (loaded.length !== prepared.rows || prepared.vectors.length !== prepared.rows * prepared.dimensions)) {
+      throw new Error('The bundled Amazon data and prepared vectors have different shapes.');
+    }
     rows = loaded; columns = Object.keys(rows[0]);
     if (!columns.length) throw new Error('No columns were found in the dataset.');
+    ($('#probe-count') as HTMLSelectElement).value = rows.length >= 1_000_000 ? '2048' : '16';
     showDatasetControls();
   } catch (error) {
     $('#column-setup').innerHTML = `<div class="error-box">${escape(error instanceof Error ? error.message : error)}</div>`;
@@ -119,7 +146,8 @@ async function loadFile(file: File): Promise<void> {
 function showDatasetControls(): void {
   if (!rows.length) return;
   const suggestions = suggestColumns(rows, columns);
-  selectedText = selectedText.length ? selectedText.filter((col) => columns.includes(col)) : suggestions.text;
+  selectedText = selectedText.length ? selectedText.filter((col) => columns.includes(col)) :
+    bundledAmazonVectors ? bundledAmazonTextColumns.filter((col) => columns.includes(col)) : suggestions.text;
   if (!selectedText.length) selectedText = columns.filter((col) => rows.some((row) => scalarMeaningful(row[col]))).slice(0, 1);
   idColumn = idColumn && columns.includes(idColumn) ? idColumn : suggestions.id;
   $('#file-summary').innerHTML = `<div class="file-chip"><span class="file-type">${escape(activeFile?.name.split('.').pop()?.toUpperCase())}</span><span><b>${escape(activeFile?.name)}</b><small>${rows.length.toLocaleString()} rows · ${columns.length} columns · ${bytes(activeFile?.size ?? 0)}</small></span><button id="clear-file" aria-label="Remove dataset">×</button></div><div class="preview-label">PREVIEW <span>first ${Math.min(3, rows.length)} rows</span></div><div class="preview-table"><table><thead><tr>${columns.slice(0, 5).map((col) => `<th>${escape(col)}</th>`).join('')}${columns.length > 5 ? '<th>…</th>' : ''}</tr></thead><tbody>${rows.slice(0, 3).map((row) => `<tr>${columns.slice(0, 5).map((col) => `<td>${escape(scalarMeaningful(row[col]).slice(0, 90))}</td>`).join('')}${columns.length > 5 ? '<td>…</td>' : ''}</tr>`).join('')}</tbody></table></div>`;
@@ -192,14 +220,22 @@ async function createIndex(): Promise<void> {
   const button = $('#build-button') as HTMLButtonElement; button.disabled = true; button.innerHTML = '<span class="loading-pulse"></span> Building…';
   records = makeRecords(rows, selectedText, idColumn);
   if (!records.length) { $('#column-setup').insertAdjacentHTML('beforeend', '<div class="error-box">No rows contain text in the selected columns.</div>'); button.disabled=false; button.innerHTML='Create embeddings &amp; build index <span>→</span>'; return; }
-  setStatus('Loading embedding model (first use downloads it to this browser)', 2);
+  const usePreparedSample = Boolean(bundledAmazonVectors) &&
+    selectedText.length === bundledAmazonTextColumns.length &&
+    selectedText.every((column, i) => column === bundledAmazonTextColumns[i]);
+  setStatus(usePreparedSample ? 'Loading prepared Amazon product embeddings' : 'Loading embedding model (first use downloads it to this browser)', 2);
   const embedStarted = performance.now();
   try {
-    vectors = await embed(records.map((record) => record.text), (done, total, status) => {
-      if (status) setStatus(status, 3);
-      else setStatus(`Embedding records · ${done.toLocaleString()} of ${total.toLocaleString()}`, 5 + 72 * done / total);
-    });
-    const embedMs = performance.now() - embedStarted;
+    if (usePreparedSample) {
+      vectors = bundledAmazonVectors;
+      if (!vectors || vectors.length !== records.length * 384) throw new Error('Prepared Amazon vectors are missing or invalid.');
+    } else {
+      vectors = await embed(records.map((record) => record.text), (done, total, status) => {
+        if (status) setStatus(status, 3);
+        else setStatus(`Embedding records · ${done.toLocaleString()} of ${total.toLocaleString()}`, 5 + 72 * done / total);
+      });
+    }
+    const embedMs = usePreparedSample ? 0 : performance.now() - embedStarted;
     const indexStarted = performance.now();
     const dimensions = vectors.length / records.length;
     index = await buildIndex(vectors, records.length, dimensions, (done, total) => {
